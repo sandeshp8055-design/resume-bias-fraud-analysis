@@ -1,14 +1,13 @@
 import hashlib
 import logging
-from typing import Dict, Optional
+import time
+from typing import Dict, Any
 
-from flask import current_app
 from sqlalchemy.exc import IntegrityError
 
 from app import db
 from app.models.models import Resume, AnonymizedResume, BiasScore, AuditLog
-from app.utils.anonymizer import ResumeAnonymizer
-from app.utils.bias_scorer import BiasNeutralScorer
+from app.services.llm_service import LLMService
 
 logger = logging.getLogger(__name__)
 
@@ -23,10 +22,8 @@ class DuplicateResumeError(ResumeServiceError):
 
 class ResumeService:
 
-    def __init__(self, anonymizer=None, scorer=None):
-        self._anonymizer = anonymizer
-        self._scorer = scorer
-
+    def __init__(self):
+        self.llm = LLMService()
 
     # --------------------------------------------------
     # MAIN PIPELINE
@@ -35,50 +32,60 @@ class ResumeService:
     def submit_resume(
         self,
         raw_text: str,
+        file = None,
         file_name: str = "",
         job_role: str = "",
         submitted_by: str = "system",
         ip_address: str = "",
         user_agent: str = "",
         job_description: str = "",
-    ) -> Dict:
+    ) -> Dict[str, Any]:
 
         self._validate_resume_text(raw_text)
 
-        # ---------------------------
-        # HASH FOR DEDUPLICATION
-        # ---------------------------
+        start_time = time.time()
 
-        file_hash = self._compute_hash(raw_text)
+        file_content = file.read() if file else b""
+
+        print(f"file size: {len(file_content)}")
+        if file:
+            file.seek(0)
+        
+        file_hash = self._compute_hash(file_content)
 
         existing = Resume.query.filter_by(file_hash=file_hash).first()
 
         if existing:
-            raise DuplicateResumeError(
-                f"Duplicate resume detected (id={existing.id})"
-            )
+            logger.warning(f"Duplicate resume detected: {existing.id}")
+
+            return {
+                "resume_id": existing.id,
+                "status": "duplicate",
+                "message": "Resume already exists",
+            }
+
+        resume = None
 
         try:
 
-            # ---------------------------
+            # -----------------------------
             # SAVE RAW RESUME
-            # ---------------------------
+            # -----------------------------
 
-            resume = Resume(
-                raw_text=raw_text,
-                file_name=file_name,
-                file_hash=file_hash,
-                job_role=job_role,
-                submitted_by=submitted_by,
-                status="processing",
-            )
+            resume = Resume()  # type: ignore
+            resume.raw_text = raw_text
+            resume.file_name = file_name
+            resume.file_hash = file_hash
+            resume.job_role = job_role
+            resume.submitted_by = submitted_by
+            resume.status = "processing"
 
             db.session.add(resume)
             db.session.flush()
 
-            # ---------------------------
+            # -----------------------------
             # AUDIT LOG
-            # ---------------------------
+            # -----------------------------
 
             self._write_audit(
                 resume_id=resume.id,
@@ -86,45 +93,47 @@ class ResumeService:
                 actor=submitted_by,
                 ip_address=ip_address,
                 user_agent=user_agent,
-                details={"file_name": file_name, "job_role": job_role},
+                details={
+                    "file_name": file_name,
+                    "job_role": job_role,
+                },
             )
 
-            # ---------------------------
-            # ANONYMIZE
-            # ---------------------------
+            # -----------------------------
+            # LLM ANALYSIS
+            # -----------------------------
 
-            anon_result = self._get_anonymizer().anonymize(raw_text)
+            analysis = self.llm.analyze_resume(raw_text, job_description)
 
-            anon_record = AnonymizedResume(
-                resume_id=resume.id,
-                anonymized_text=anon_result.anonymized_text,
-                pii_detected=anon_result.pii_detected,
-                rules_applied=anon_result.rules_applied,
-                token_count_original=anon_result.original_length,
-                token_count_anonymized=anon_result.anonymized_length,
-            )
+            if not analysis:
+                raise ResumeServiceError("LLM analysis failed")
+            # -----------------------------
+            # SAVE ANONYMIZED RESUME
+            # -----------------------------
 
-            db.session.add(anon_record)
+            anonymized_record = AnonymizedResume()  # type: ignore
+            anonymized_record.resume_id = resume.id
+            anonymized_record.anonymized_text = analysis.get("anonymized_text", raw_text)
+            anonymized_record.pii_detected = analysis.get("pii_detected", {}) or {}
+            anonymized_record.rules_applied = {}
+            anonymized_record.token_count_original = None
+            anonymized_record.token_count_anonymized = None
 
-            # ---------------------------
-            # SCORE
-            # ---------------------------
+            db.session.add(anonymized_record)
 
-            score_result = self._get_scorer().score(
-                anon_result.anonymized_text,
-                job_description=job_description,
-            )
+            # -----------------------------
+            # SAVE BIAS SCORE
+            # -----------------------------
 
-            bias_score = BiasScore(
-                resume_id=resume.id,
-                overall_score=score_result.overall_score,
-                skill_relevance_score=score_result.skill_relevance_score,
-                experience_score=score_result.experience_score,
-                education_score=score_result.education_score,
-                keyword_match_score=score_result.keyword_match_score,
-                feature_importances=score_result.feature_importances,
-                model_version=score_result.model_version,
-            )
+            bias_score = BiasScore()  # type: ignore
+            bias_score.resume_id = resume.id
+            bias_score.overall_score = float(analysis.get("overall_score", 0))
+            bias_score.skill_relevance_score = analysis.get("skill_relevance_score", 0)
+            bias_score.experience_score = analysis.get("experience_score", 0)
+            bias_score.education_score = analysis.get("education_score", 0)
+            bias_score.keyword_match_score = analysis.get("keyword_match_score", 0)
+            bias_score.feature_importances = {}
+            bias_score.model_version = "llm-v1"
 
             db.session.add(bias_score)
 
@@ -132,9 +141,20 @@ class ResumeService:
 
             db.session.commit()
 
+            pipeline_time = round(time.time() - start_time, 3)
+
+            logger.info(
+                "Resume processed successfully",
+                extra={
+                    "resume_id": resume.id,
+                    "job_role": job_role,
+                    "processing_time": pipeline_time,
+                },
+            )
+
             return {
                 "resume_id": resume.id,
-                "anonymized_resume_id": anon_record.id,
+                "anonymized_resume_id": anonymized_record.id,
                 "status": "processed",
                 "score": bias_score.to_dict(),
             }
@@ -148,46 +168,21 @@ class ResumeService:
 
             db.session.rollback()
 
-            if "resume" in locals():
+            if resume:
                 self._mark_failed(resume.id)
 
-            logger.exception("Pipeline error")
+            logger.exception("Resume processing pipeline failed")
 
             raise ResumeServiceError(str(e)) from e
-
 
     # --------------------------------------------------
     # HELPERS
     # --------------------------------------------------
 
-    def _get_anonymizer(self):
-
-        if self._anonymizer is None:
-
-            cfg = current_app.config
-
-            self._anonymizer = ResumeAnonymizer({
-                "anonymize_name": cfg.get("ANONYMIZE_NAME", True),
-                "anonymize_email": cfg.get("ANONYMIZE_EMAIL", True),
-                "anonymize_phone": cfg.get("ANONYMIZE_PHONE", True),
-            })
-
-        return self._anonymizer
-
-
-    def _get_scorer(self):
-
-        if self._scorer is None:
-            self._scorer = BiasNeutralScorer()
-
-        return self._scorer
-
-
     @staticmethod
-    def _compute_hash(text: str):
+    def _compute_hash(data: bytes) -> str:
 
-        return hashlib.sha256(text.encode("utf-8")).hexdigest()
-
+        return hashlib.sha256(data).hexdigest()
 
     @staticmethod
     def _validate_resume_text(text: str):
@@ -198,22 +193,20 @@ class ResumeService:
         if len(text) < 50:
             raise ResumeServiceError("Resume text must be at least 50 characters")
 
-
     @staticmethod
     def _write_audit(resume_id, action, actor="system",
                      ip_address="", user_agent="", details=None):
 
-        log = AuditLog(
-            resume_id=resume_id,
-            action=action,
-            actor=actor,
-            ip_address=ip_address,
-            user_agent=user_agent,
-            details=details or {}
-        )
+        log = AuditLog()# type: ignore
+        log.resume_id = resume_id
+        log.action = action
+        log.actor = actor
+        log.ip_address = ip_address
+        log.user_agent = user_agent
+        log.details = details or {}
+        
 
         db.session.add(log)
-
 
     @staticmethod
     def _mark_failed(resume_id):

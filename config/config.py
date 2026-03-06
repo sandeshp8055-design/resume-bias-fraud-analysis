@@ -86,10 +86,7 @@ class DevelopmentConfig(BaseConfig):
     SQLALCHEMY_ECHO = True
 
     # Optional: use SQLite locally
-    SQLALCHEMY_DATABASE_URI = os.getenv(
-        "DEV_DATABASE_URI",
-        "sqlite:///app.db"
-    )
+    
 
 
 # ------------------------------------------------

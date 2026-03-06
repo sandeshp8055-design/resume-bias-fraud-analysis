@@ -99,7 +99,7 @@ class AnonymizedResume(db.Model):
 
     anonymized_text = db.Column(db.Text)
 
-    pii_detected = db.Column(db.Boolean, default=False)
+    pii_detected = db.Column(db.JSON)
 
     rules_applied = db.Column(db.JSON)
 
