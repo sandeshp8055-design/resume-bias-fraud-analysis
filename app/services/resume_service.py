@@ -32,7 +32,7 @@ class ResumeService:
     def submit_resume(
         self,
         raw_text: str,
-        file = None,
+        file=None,
         file_name: str = "",
         job_role: str = "",
         submitted_by: str = "system",
@@ -45,12 +45,11 @@ class ResumeService:
 
         start_time = time.time()
 
-        file_content = file.read() if file else b""
+        file_content = file.read() if file else raw_text.encode()
 
-        print(f"file size: {len(file_content)}")
         if file:
             file.seek(0)
-        
+
         file_hash = self._compute_hash(file_content)
 
         existing = Resume.query.filter_by(file_hash=file_hash).first()
@@ -72,7 +71,7 @@ class ResumeService:
             # SAVE RAW RESUME
             # -----------------------------
 
-            resume = Resume()  # type: ignore
+            resume = Resume()
             resume.raw_text = raw_text
             resume.file_name = file_name
             resume.file_hash = file_hash
@@ -107,11 +106,12 @@ class ResumeService:
 
             if not analysis:
                 raise ResumeServiceError("LLM analysis failed")
+
             # -----------------------------
             # SAVE ANONYMIZED RESUME
             # -----------------------------
 
-            anonymized_record = AnonymizedResume()  # type: ignore
+            anonymized_record = AnonymizedResume()
             anonymized_record.resume_id = resume.id
             anonymized_record.anonymized_text = analysis.get("anonymized_text", raw_text)
             anonymized_record.pii_detected = analysis.get("pii_detected", {}) or {}
@@ -125,7 +125,7 @@ class ResumeService:
             # SAVE BIAS SCORE
             # -----------------------------
 
-            bias_score = BiasScore()  # type: ignore
+            bias_score = BiasScore()
             bias_score.resume_id = resume.id
             bias_score.overall_score = float(analysis.get("overall_score", 0))
             bias_score.skill_relevance_score = analysis.get("skill_relevance_score", 0)
@@ -176,12 +176,40 @@ class ResumeService:
             raise ResumeServiceError(str(e)) from e
 
     # --------------------------------------------------
+    # LIST RESUMES
+    # --------------------------------------------------
+
+    def list_resumes(self, page=1, per_page=20, status=None, job_role=None):
+
+        query = Resume.query
+
+        if status:
+            query = query.filter(Resume.status == status)
+
+        if job_role:
+            query = query.filter(Resume.job_role == job_role)
+
+        pagination = query.paginate(
+            page=page,
+            per_page=per_page,
+            error_out=False
+        )
+
+        resumes = [r.to_dict() for r in pagination.items]
+
+        return {
+            "page": page,
+            "per_page": per_page,
+            "total": pagination.total,
+            "resumes": resumes
+        }
+
+    # --------------------------------------------------
     # HELPERS
     # --------------------------------------------------
 
     @staticmethod
     def _compute_hash(data: bytes) -> str:
-
         return hashlib.sha256(data).hexdigest()
 
     @staticmethod
@@ -197,14 +225,13 @@ class ResumeService:
     def _write_audit(resume_id, action, actor="system",
                      ip_address="", user_agent="", details=None):
 
-        log = AuditLog()# type: ignore
+        log = AuditLog()
         log.resume_id = resume_id
         log.action = action
         log.actor = actor
         log.ip_address = ip_address
         log.user_agent = user_agent
         log.details = details or {}
-        
 
         db.session.add(log)
 
